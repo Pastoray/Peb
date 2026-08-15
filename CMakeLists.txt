@@ -30,24 +30,8 @@ FetchContent_Declare(
 set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(gtest gbench)
 
-file(GLOB PEB_TESTS tests/*.cpp)
-add_executable(
-  peb_tests
-  ${PEB_TESTS}
-)
-
-target_include_directories(peb_tests PRIVATE include ${LIBURING_INCLUDE_DIR})
-target_link_libraries(
-  peb_tests PRIVATE
-  gtest_main
-  OpenSSL::SSL 
-  OpenSSL::Crypto
-  Threads::Threads
-  ${LIBURING_LIBRARY}
-)
-
-target_sources(
-  peb_tests PRIVATE 
+add_library(
+  peb_core STATIC
   src/async_file_reader.cpp
   src/backend_pool.cpp
   src/connection.cpp
@@ -62,52 +46,17 @@ target_sources(
   src/websocket_connection.cpp
 )
 
-include(GoogleTest)
-gtest_discover_tests(peb_tests)
+target_include_directories(peb_core PUBLIC include ${LIBURING_INCLUDE_DIR})
+target_link_libraries(peb_core PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${LIBURING_LIBRARY})
 
-add_executable(
-  peb 
-  src/main.cpp
-  src/server.cpp
-  src/router.cpp
-  src/tls_context.cpp
-)
-target_include_directories(peb PRIVATE include)
-target_link_libraries(peb PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+add_executable(peb src/main.cpp)
+target_link_libraries(peb PRIVATE peb_core)
 
-add_executable(
-  peb_epoll
-  src/main_epoll.cpp
-  src/reactor.cpp
-  src/connection.cpp
-  src/router.cpp
-  src/tls_context.cpp
-  src/hpack.cpp
-  src/http2_connection.cpp
-  src/websocket.cpp
-  src/websocket_connection.cpp
-  src/async_file_reader.cpp
-)
-target_include_directories(peb_epoll PRIVATE include ${LIBURING_INCLUDE_DIR})
-target_link_libraries(peb_epoll PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${LIBURING_LIBRARY})
+add_executable(peb_epoll src/main_epoll.cpp)
+target_link_libraries(peb_epoll PRIVATE peb_core)
 
-add_executable(
-  peb_proxy
-  src/main_proxy.cpp
-  src/proxy_server.cpp
-  src/backend_pool.cpp
-  src/tls_context.cpp
-)
-target_include_directories(peb_proxy PRIVATE include)
-target_link_libraries(peb_proxy PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+add_executable(peb_proxy src/main_proxy.cpp)
+target_link_libraries(peb_proxy PRIVATE peb_core)
 
-add_executable(
-  peb_benchmarks
-  bench/benchmarks.cpp
-  src/hpack.cpp
-  src/router.cpp
-  src/backend_pool.cpp
-)
-target_include_directories(peb_benchmarks PRIVATE include)
-target_link_libraries(peb_benchmarks PRIVATE benchmark::benchmark OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
-
+add_subdirectory(tests)
+add_subdirectory(bench)
