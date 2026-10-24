@@ -25,8 +25,8 @@ public:
     std::size_t total_sent = 0;
     while (total_sent < data_size)
     {
-      ssize_t sent =
-        send(client_fd_, data + total_sent, data_size - total_sent, 0);
+      ssize_t sent = send(
+        client_fd_, data + total_sent, data_size - total_sent, MSG_NOSIGNAL);
       if (sent <= 0)
         return false;
       total_sent += static_cast<std::size_t>(sent);
@@ -41,6 +41,13 @@ public:
       close(client_fd_);
       client_fd_ = -1;
     }
+  }
+
+  int release_socket()
+  {
+    int fd = client_fd_;
+    client_fd_ = -1;
+    return fd;
   }
 
   const char* security_info() const override { return "plaintext"; }

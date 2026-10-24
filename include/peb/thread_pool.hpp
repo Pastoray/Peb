@@ -2,11 +2,14 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <algorithm>
 #include <functional>
 #include <mutex>
+#include <limits>
 #include <queue>
 #include <thread>
 #include <vector>
+#include "peb/metrics.hpp"
 
 // A simple fixed-size thread pool. We hand it a std::function<void()> job
 // (in our case: "handle this one client connection") and it runs it on
@@ -14,8 +17,13 @@
 class ThreadPool
 {
 public:
-  explicit ThreadPool(std::size_t num_threads) : stopping_(false)
+  explicit ThreadPool(std::size_t num_threads, std::size_t max_queued_jobs = 0)
+    : max_queued_jobs_(max_queued_jobs == 0
+          ? std::numeric_limits<std::size_t>::max()
+          : max_queued_jobs),
+      stopping_(false)
   {
+    num_threads = std::max<std::size_t>(1, num_threads);
     for (std::size_t i = 0; i < num_threads; ++i)
     {
       workers_.emplace_back([this] { worker_loop(); });
@@ -36,13 +44,17 @@ public:
     }
   }
 
-  void enqueue(std::function<void()> job)
+  bool enqueue(std::function<void()> job)
   {
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
+      if (stopping_ || jobs_.size() >= max_queued_jobs_)
+        return false;
       jobs_.push(std::move(job));
+      ServerMetrics::instance().queue_job_added();
     }
     cv_.notify_one();
+    return true;
   }
 
   // How many jobs are currently executing (not counting ones still
@@ -89,6 +101,7 @@ private:
           return;
         job = std::move(jobs_.front());
         jobs_.pop();
+        ServerMetrics::instance().queue_job_removed();
       }
       active_jobs_.fetch_add(1, std::memory_order_relaxed);
       job(); // run outside the lock
@@ -98,6 +111,7 @@ private:
 
   std::vector<std::thread> workers_;
   std::queue<std::function<void()>> jobs_;
+  const std::size_t max_queued_jobs_;
   std::mutex queue_mutex_;
   std::condition_variable cv_;
   std::atomic<bool> stopping_;

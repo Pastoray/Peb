@@ -62,6 +62,11 @@ bool AsyncFileReader::submit_read(const std::string& full_path,
   }
 
   auto pending = std::make_unique<PendingRead>();
+  if (file_stat.st_size < 0 ||
+      !pending->reservation.grow(static_cast<std::size_t>(file_stat.st_size))) {
+    close(fd);
+    return false;
+  }
   pending->fd = fd;
   pending->buffer.resize(static_cast<std::size_t>(file_stat.st_size));
   pending->callback = std::move(callback);
@@ -130,8 +135,7 @@ void AsyncFileReader::process_completions()
     }
     else
     {
-      pending->callback(
-        std::string(pending->buffer.data(), pending->buffer.size()));
+      pending->callback(std::move(pending->buffer));
     }
   }
 

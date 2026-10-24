@@ -29,6 +29,10 @@ Connection::Connection(
       async_file_reader_(async_file_reader),
       self_cell_(std::make_shared<Connection*>(this))
 {
+  if (router_)
+    parser_.set_streaming_factory([this](const HttpRequest& request) {
+      return router_->create_streaming_session(request);
+    });
 }
 
 Connection::~Connection()
@@ -58,7 +62,13 @@ Connection::IoOutcome Connection::raw_read(char* buf, std::size_t len)
   {
     int n = SSL_read(ssl_, buf, static_cast<int>(len));
     if (n > 0)
+    {
+      last_io_at_ = Clock::now();
+      idle_deadline_ = last_io_at_ + std::chrono::seconds(60);
+      if (!is_http2_ && !is_websocket_ && !request_deadline_)
+        request_deadline_ = last_io_at_ + std::chrono::seconds(120);
       return { IoStatus::ok, n };
+    }
     int err = SSL_get_error(ssl_, n);
     if (err == SSL_ERROR_WANT_READ)
       return { IoStatus::would_block_read, 0 };
@@ -71,7 +81,13 @@ Connection::IoOutcome Connection::raw_read(char* buf, std::size_t len)
 
   ssize_t n = ::recv(fd_, buf, len, 0);
   if (n > 0)
+  {
+    last_io_at_ = Clock::now();
+    idle_deadline_ = last_io_at_ + std::chrono::seconds(60);
+    if (!is_http2_ && !is_websocket_ && !request_deadline_)
+      request_deadline_ = last_io_at_ + std::chrono::seconds(120);
     return { IoStatus::ok, static_cast<int>(n) };
+  }
   if (n == 0)
     return { IoStatus::closed, 0 };
   if (errno == EAGAIN || errno == EWOULDBLOCK)
@@ -85,7 +101,11 @@ Connection::IoOutcome Connection::raw_write(const char* buf, std::size_t len)
   {
     int n = SSL_write(ssl_, buf, static_cast<int>(len));
     if (n > 0)
+    {
+      last_io_at_ = Clock::now();
+      idle_deadline_ = last_io_at_ + std::chrono::seconds(60);
       return { IoStatus::ok, n };
+    }
     int err = SSL_get_error(ssl_, n);
     if (err == SSL_ERROR_WANT_READ)
       return { IoStatus::would_block_read, 0 };
@@ -98,7 +118,11 @@ Connection::IoOutcome Connection::raw_write(const char* buf, std::size_t len)
 
   ssize_t n = ::send(fd_, buf, len, MSG_NOSIGNAL);
   if (n > 0)
+  {
+    last_io_at_ = Clock::now();
+    idle_deadline_ = last_io_at_ + std::chrono::seconds(60);
     return { IoStatus::ok, static_cast<int>(n) };
+  }
   if (errno == EAGAIN || errno == EWOULDBLOCK)
     return { IoStatus::would_block_write, 0 };
   return { IoStatus::error, 0 };
@@ -163,6 +187,7 @@ void Connection::check_alpn_and_maybe_switch_to_http2()
   if (proto && proto_len == 2 && proto[0] == 'h' && proto[1] == '2')
   {
     is_http2_ = true;
+    request_deadline_.reset();
     http2_ = std::make_unique<Http2Connection>(
       *router_, [this](const std::string& data) { send_bytes(data); });
     http2_->set_client_cert_subject(client_cert_subject_);
@@ -174,7 +199,10 @@ bool Connection::on_readable()
   if (!handshake_done_)
   {
     if (!do_handshake())
+    {
+      ServerMetrics::instance().error();
       return false;
+    }
     if (!handshake_done_)
       return true; // still handshaking
   }
@@ -192,6 +220,7 @@ bool Connection::on_readable()
       {
         if (!http2_->feed(buf, static_cast<std::size_t>(outcome.bytes)))
         {
+          ServerMetrics::instance().error();
           return false; // HTTP/2 connection-level protocol error
         }
       }
@@ -199,6 +228,7 @@ bool Connection::on_readable()
       {
         if (!ws_parser_.feed(buf, static_cast<std::size_t>(outcome.bytes)))
         {
+          ServerMetrics::instance().error();
           return false; // WebSocket protocol error
         }
         process_websocket_messages();
@@ -207,6 +237,7 @@ bool Connection::on_readable()
       {
         if (!parser_.feed(buf, static_cast<std::size_t>(outcome.bytes)))
         {
+          ServerMetrics::instance().error();
           return false; // malformed HTTP/1.1 request
         }
         process_available_requests();
@@ -247,6 +278,11 @@ bool Connection::on_writable()
 
 bool Connection::on_timer()
 {
+  auto now = Clock::now();
+  if ((!handshake_done_ && now >= accepted_at_ + std::chrono::seconds(10)) ||
+      (idle_deadline_ && now >= *idle_deadline_) ||
+      (request_deadline_ && now >= *request_deadline_))
+    return false;
   if (is_http2_)
   {
     http2_->fire_due_timers();
@@ -301,6 +337,12 @@ bool Connection::flush_write_buffer()
     return false; // error/closed
   }
   want_write_event_ = false;
+  if (write_buffer_.empty()) {
+    std::string().swap(write_buffer_);
+    write_buffer_reservation_.shrink(write_buffer_reservation_.bytes());
+  }
+  else if (write_buffer_.capacity() > write_buffer_.size() * 2 + 4096)
+    write_buffer_.shrink_to_fit();
   // Only honor close_after_write_ once we're not mid-stream: the buffer
   // legitimately drains to empty *between* chunks while waiting for the
   // next timer tick, and that must not be mistaken for "response fully
@@ -312,6 +354,10 @@ bool Connection::flush_write_buffer()
 
 void Connection::send_bytes(const std::string& data)
 {
+  if (!write_buffer_reservation_.grow(data.size())) {
+    closing_ = true;
+    return;
+  }
   write_buffer_ += data;
   flush_write_buffer(); // try immediately; anything left over stays buffered
                         // for EPOLLOUT
@@ -328,6 +374,8 @@ void Connection::process_available_requests()
   while (parser_.has_request())
   {
     HttpRequest req = parser_.pop_request();
+    if (!parser_.has_partial_request())
+      request_deadline_.reset();
     req.client_cert_subject = client_cert_subject_;
 
     // Check for a WebSocket upgrade request BEFORE normal routing --
@@ -365,6 +413,12 @@ void Connection::process_available_requests()
     }
 
     HttpResponse res = router_->route(req);
+    BufferReservation response_body_reservation;
+    if (!res.body_reservation && !res.use_chunked_encoding && !res.body.empty() &&
+        !response_body_reservation.grow(res.body.size())) {
+      res = HttpResponse{};
+      res.set_status(503, "Service Unavailable");
+    }
     res.headers["Connection"] = keep_alive ? "keep-alive" : "close";
 
     if (!res.use_chunked_encoding)
@@ -404,6 +458,12 @@ void Connection::produce_next_chunk()
     next_deadline_.reset();
     if (close_after_write_ && write_buffer_.empty())
       closing_ = true;
+    return;
+  }
+
+  BufferReservation chunk_reservation;
+  if (!chunk_reservation.grow(chunk->size())) {
+    closing_ = true;
     return;
   }
 
@@ -457,7 +517,7 @@ void Connection::handle_async_file_result(std::optional<std::string> contents,
   HttpResponse res;
   if (contents)
   {
-    res.set_body(*contents, FileUtils::get_mime_type(full_path));
+    res.set_body(std::move(*contents), FileUtils::get_mime_type(full_path));
   }
   else
   {
@@ -495,6 +555,7 @@ void Connection::upgrade_to_websocket(
   send_bytes(response.str());
 
   is_websocket_ = true;
+  request_deadline_.reset();
   ws_handlers_ = &handlers;
   ws_conn_ = std::make_unique<WebSocketConnection>(*this);
 

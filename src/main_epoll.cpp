@@ -3,6 +3,7 @@
 #include "peb/router.hpp"
 #include "peb/tls_context.hpp"
 #include <chrono>
+#include <algorithm>
 #include <csignal>
 #include <ctime>
 #include <iostream>
@@ -159,6 +160,12 @@ int main(int argc, char* argv[])
     require_client_cert = (std::string(argv[7]) == "true");
   if (argc > 8)
     num_reactor_threads = static_cast<unsigned int>(std::stoi(argv[8]));
+  std::size_t max_connections_per_worker = 4096;
+  if (argc > 9)
+    max_connections_per_worker = static_cast<std::size_t>(std::stoull(argv[9]));
+  num_reactor_threads = std::clamp(num_reactor_threads, 1u, 64u);
+  max_connections_per_worker = std::clamp<std::size_t>(
+    max_connections_per_worker, 1, 65536);
 
   TlsContext tls_context(
     cert_path, key_path, client_ca_path, require_client_cert, true);
@@ -190,14 +197,16 @@ int main(int argc, char* argv[])
   for (unsigned int i = 0; i < num_reactor_threads; i++)
   {
     http_reactors.push_back(
-      std::make_unique<Reactor>(http_port, http_router, nullptr));
+      std::make_unique<Reactor>(http_port, http_router, nullptr,
+                                max_connections_per_worker));
   }
   if (tls_ok)
   {
     for (unsigned int i = 0; i < num_reactor_threads; i++)
     {
       https_reactors.push_back(
-        std::make_unique<Reactor>(https_port, https_router, &tls_context));
+        std::make_unique<Reactor>(https_port, https_router, &tls_context,
+                                  max_connections_per_worker));
     }
   }
 

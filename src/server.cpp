@@ -36,7 +36,8 @@ namespace
 Server::Server(
   int port, Router& router, std::size_t num_threads, TlsContext* tls_context)
     : port_(port), router_(router),
-      pool_(std::make_unique<ThreadPool>(num_threads)),
+      pool_(std::make_unique<ThreadPool>(
+        num_threads, (num_threads == 0 ? 1 : num_threads) * 64)),
       tls_context_(tls_context)
 {
 }
@@ -125,7 +126,18 @@ void Server::accept_loop()
     // TLS handshakes are latency/CPU work, so they happen inside the
     // worker thread, not here -- a slow handshake must never block new
     // connections from being accepted.
-    pool_->enqueue([this, client_fd] { handle_client(client_fd); });
+    // Bound queued sockets as well as running workers. When both are full,
+    // close the accepted fd immediately; this keeps overload from turning
+    // into unbounded descriptors, memory, and wait time.
+    active_connections_++;
+    ServerMetrics::instance().connection_opened();
+    if (!pool_->enqueue([this, client_fd] { handle_client(client_fd); }))
+    {
+      active_connections_--;
+      ServerMetrics::instance().connection_closed();
+      ServerMetrics::instance().connection_rejected();
+      close(client_fd);
+    }
   }
 }
 
@@ -135,7 +147,6 @@ void Server::handle_client(int client_fd)
   // the client's next request. Without a timeout, a client that never
   // sends anything (or disappears without closing cleanly) would tie up
   // a worker thread forever. 15s is a reasonable default idle window.
-  active_connections_++;
   timeval idle_timeout{ 15, 0 };
   setsockopt(
     client_fd, SOL_SOCKET, SO_RCVTIMEO, &idle_timeout, sizeof(idle_timeout));
@@ -156,6 +167,7 @@ void Server::handle_client(int client_fd)
   if (!stream->handshake())
   {
     active_connections_--;
+    ServerMetrics::instance().connection_closed();
     return; // handshake failures are routine (scanners, mismatches) -- not
             // logged as errors
   }
@@ -193,13 +205,28 @@ void Server::handle_client(int client_fd)
       break;
   }
   active_connections_--;
+  ServerMetrics::instance().connection_closed();
 }
 
 bool Server::send_response(SocketStream& stream, HttpResponse& res)
 {
+  BufferReservation body_reservation;
+  if (!res.body_reservation && !res.use_chunked_encoding && !res.body.empty() &&
+      !body_reservation.grow(res.body.size())) {
+    res = HttpResponse{};
+    res.set_status(503, "Service Unavailable");
+  }
   if (!res.use_chunked_encoding)
   {
     std::string response_str = res.to_string();
+    BufferReservation wire_reservation;
+    if (!wire_reservation.grow(response_str.size())) {
+      body_reservation = BufferReservation{};
+      res = HttpResponse{};
+      res.set_status(503, "Service Unavailable");
+      response_str = res.to_string();
+      if (!wire_reservation.grow(response_str.size())) return false;
+    }
     return stream.write(response_str.c_str(), response_str.size());
   }
 
@@ -207,14 +234,20 @@ bool Server::send_response(SocketStream& stream, HttpResponse& res)
   // wrapped as "<hex length>\r\n<data>\r\n", ending with the standard
   // zero-length terminator chunk "0\r\n\r\n".
   std::string header_str = res.headers_only_to_string();
+  BufferReservation header_reservation;
+  if (!header_reservation.grow(header_str.size())) return false;
   if (!stream.write(header_str.c_str(), header_str.size()))
     return false;
 
   while (auto chunk = res.next_chunk())
   {
+    BufferReservation chunk_reservation;
+    if (!chunk_reservation.grow(chunk->size())) return false;
     std::ostringstream chunk_frame;
     chunk_frame << std::hex << chunk->size() << "\r\n" << *chunk << "\r\n";
     std::string frame_str = chunk_frame.str();
+    BufferReservation frame_reservation;
+    if (!frame_reservation.grow(frame_str.size())) return false;
     if (!stream.write(frame_str.c_str(), frame_str.size()))
       return false;
   }

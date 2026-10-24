@@ -1,5 +1,6 @@
 #include "peb/backend_pool.hpp"
 #include "peb/hpack.hpp"
+#include "peb/qpack.hpp"
 #include "peb/router.hpp"
 #include <benchmark/benchmark.h>
 #include <string>
@@ -52,6 +53,39 @@ static void BM_Hpack_HuffmanDecode(benchmark::State& state)
   state.SetBytesProcessed(state.iterations() * compressed_input.size());
 }
 BENCHMARK(BM_Hpack_HuffmanDecode);
+
+static void BM_QpackEncodeHeaders(benchmark::State& state)
+{
+  qpack::Encoder encoder;
+  const std::vector<qpack::HeaderField> fields = {
+    {":status", "200"}, {"content-type", "application/json"},
+    {"cache-control", "no-cache"}, {"x-request-id", "0123456789abcdef"}
+  };
+  const auto encoded_size = encoder.encode(fields).size();
+  for (auto _ : state) {
+    auto encoded = encoder.encode(fields);
+    benchmark::DoNotOptimize(encoded);
+  }
+  state.SetBytesProcessed(state.iterations() * encoded_size);
+}
+BENCHMARK(BM_QpackEncodeHeaders);
+
+static void BM_QpackDecodeHeaders(benchmark::State& state)
+{
+  qpack::Encoder encoder;
+  qpack::Decoder decoder;
+  const std::vector<qpack::HeaderField> fields = {
+    {":status", "200"}, {"content-type", "application/json"},
+    {"cache-control", "no-cache"}, {"x-request-id", "0123456789abcdef"}
+  };
+  const auto encoded = encoder.encode(fields);
+  for (auto _ : state) {
+    auto decoded = decoder.decode(encoded.data(), encoded.size());
+    benchmark::DoNotOptimize(decoded);
+  }
+  state.SetBytesProcessed(state.iterations() * encoded.size());
+}
+BENCHMARK(BM_QpackDecodeHeaders);
 
 static void BM_Router_DeepMatch(benchmark::State& state)
 {

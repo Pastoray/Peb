@@ -67,16 +67,19 @@ int connect_with_timeout(const std::string& host, int port, int timeout_seconds)
 }
 
 BackendPool::BackendPool(const std::vector<std::string>& backend_specs,
-  std::string health_check_path, std::chrono::seconds health_check_interval)
+  std::string health_check_path, std::chrono::seconds health_check_interval,
+  std::size_t max_idle_connections)
     : health_check_path_(std::move(health_check_path)),
-      health_check_interval_(health_check_interval)
+      health_check_interval_(health_check_interval),
+      max_idle_connections_(max_idle_connections)
 {
   for (const auto& spec : backend_specs)
   {
     try
     {
       auto [host, port] = parse_host_port(spec);
-      backends_.push_back(std::make_unique<Backend>(host, port));
+      backends_.push_back(std::make_unique<Backend>(
+        host, port, max_idle_connections_));
       Logger::info("backend_pool",
         "Backend registered: " + host + ":" + std::to_string(port));
     }

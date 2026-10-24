@@ -1,5 +1,7 @@
 #pragma once
+#include "buffer_budget.hpp"
 #include <functional>
+#include <memory>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -11,6 +13,7 @@ struct HttpResponse
   std::string status_text = "OK";
   std::map<std::string, std::string> headers;
   std::string body;
+  std::shared_ptr<BufferReservation> body_reservation;
 
   // When set, the response is sent using Transfer-Encoding: chunked
   // instead of a fixed Content-Length -- useful when the full body size
@@ -36,6 +39,13 @@ struct HttpResponse
   void set_body(const std::string& content, const std::string& content_type)
   {
     body = content;
+    headers["Content-Type"] = content_type;
+    headers["Content-Length"] = std::to_string(body.size());
+  }
+
+  void set_body(std::string&& content, const std::string& content_type)
+  {
+    body = std::move(content);
     headers["Content-Type"] = content_type;
     headers["Content-Length"] = std::to_string(body.size());
   }

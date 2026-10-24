@@ -18,7 +18,8 @@
 class Reactor
 {
 public:
-  Reactor(int port, const Router& router, TlsContext* tls_context);
+  Reactor(int port, const Router& router, TlsContext* tls_context,
+          std::size_t max_connections = 4096);
   ~Reactor();
 
   void
@@ -47,6 +48,7 @@ private:
   int compute_epoll_timeout_ms_or(int fallback_if_negative) const;
 
   int port_;
+  const std::size_t max_connections_;
   int listen_fd_ = -1;
   int epoll_fd_ = -1;
   int stop_eventfd_ = -1;

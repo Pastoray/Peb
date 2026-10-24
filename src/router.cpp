@@ -3,8 +3,33 @@
 
 HttpResponse Router::route(const HttpRequest& req) const
 {
-  bool path_exists = (get_routes_.find(req.path) != get_routes_.end() ||
-                      post_routes_.find(req.path) != post_routes_.end());
+  auto started = std::chrono::steady_clock::now();
+  HttpResponse response;
+  try
+  {
+    if (req.streaming_session && req.streaming_session->on_complete)
+      response = req.streaming_session->on_complete(req);
+    else
+      response = route_impl(req);
+  }
+  catch (...)
+  {
+    ServerMetrics::instance().error();
+    response = HttpResponse::make_500();
+  }
+  ServerMetrics::instance().request_finished(
+    std::chrono::steady_clock::now() - started, response.status_code);
+  return response;
+}
+
+HttpResponse Router::route_impl(const HttpRequest& req) const
+{
+  if (fallback_handler_)
+    return fallback_handler_(req);
+  bool path_exists =
+    (get_routes_.find(req.path) != get_routes_.end() ||
+      post_routes_.find(req.path) != post_routes_.end() ||
+      streaming_post_routes_.find(req.path) != streaming_post_routes_.end());
   if (!path_exists)
     return HttpResponse::make_404();
   if (req.method == "GET")
@@ -18,6 +43,15 @@ HttpResponse Router::route(const HttpRequest& req) const
     auto it = post_routes_.find(req.path);
     if (it != post_routes_.end())
       return it->second(req);
+    auto streaming = streaming_post_routes_.find(req.path);
+    if (streaming != streaming_post_routes_.end())
+    {
+      auto session = streaming->second(req);
+      if (!req.body.empty() && session.on_body)
+        session.on_body(req.body);
+      if (session.on_complete)
+        return session.on_complete(req);
+    }
   }
 
   HttpResponse res;

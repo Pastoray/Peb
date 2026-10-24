@@ -1,4 +1,5 @@
 #pragma once
+#include "buffer_budget.hpp"
 #include "async_file_reader.hpp"
 #include "http2_connection.hpp"
 #include "http_parser.hpp"
@@ -61,11 +62,15 @@ public:
 
   std::optional<Clock::time_point> next_deadline() const
   {
+    std::optional<Clock::time_point> deadline = idle_deadline_;
+    if (!handshake_done_)
+      deadline = earlier(deadline, accepted_at_ + std::chrono::seconds(10));
+    deadline = earlier(deadline, request_deadline_);
     if (is_http2_)
-      return http2_->next_deadline();
+      return earlier(deadline, http2_->next_deadline());
     if (is_websocket_)
-      return ws_next_deadline_;
-    return next_deadline_;
+      return earlier(deadline, ws_next_deadline_);
+    return earlier(deadline, next_deadline_);
   }
 
   // --- Called by WebSocketConnection on behalf of a user handler ---
@@ -76,6 +81,14 @@ public:
     std::chrono::milliseconds interval, std::function<void()> callback);
 
 private:
+  static std::optional<Clock::time_point> earlier(
+    std::optional<Clock::time_point> a,
+    std::optional<Clock::time_point> b)
+  {
+    if (!a) return b;
+    if (!b) return a;
+    return *a < *b ? a : b;
+  }
   enum class IoStatus
   {
     ok,
@@ -149,8 +162,14 @@ private:
   const WebSocketHandlers* ws_handlers_ = nullptr;
   std::function<void()> ws_timer_callback_;
   std::optional<Clock::time_point> ws_next_deadline_;
+  Clock::time_point accepted_at_ = Clock::now();
+  Clock::time_point last_io_at_ = accepted_at_;
+  std::optional<Clock::time_point> idle_deadline_ =
+    accepted_at_ + std::chrono::seconds(60);
+  std::optional<Clock::time_point> request_deadline_;
 
   std::string write_buffer_;
+  BufferReservation write_buffer_reservation_;
   bool want_read_event_ = true;
   bool want_write_event_ = false;
 

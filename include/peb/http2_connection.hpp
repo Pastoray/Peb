@@ -81,9 +81,15 @@ private:
     uint32_t id;
     std::string
       header_block_buffer; // accumulates HEADERS (+ CONTINUATION) fragments
+    BufferReservation request_header_reservation;
     bool headers_complete = false;
     HttpRequest pending_request; // built once headers are fully decoded
+    std::shared_ptr<StreamingRequestSession> streaming_session;
     std::string body;
+    std::size_t body_bytes_received = 0;
+    BufferReservation request_body_reservation;
+    BufferReservation response_body_reservation;
+    std::shared_ptr<BufferReservation> response_body_lease;
     bool end_stream_received = false;
     int32_t send_window =
       65535; // how many more DATA bytes we may send on this stream
@@ -127,6 +133,7 @@ private:
   SendFn send_fn_;
 
   std::string read_buffer_;
+  BufferReservation read_buffer_reservation_;
   bool preface_consumed_ = false;
   bool settings_received_ = false;
   bool goaway_received_ = false;

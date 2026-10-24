@@ -8,6 +8,16 @@ if(NOT UNIX AND NOT APPLE)
   message(FATAL_ERROR "Peb requires a Unix-like environment (Linux or macOS) to compile due to epoll, io_uring, and standard path structures.")
 endif()
 
+include(cmake/CPM.cmake)
+set(PICOQUIC_FETCH_PTLS ON CACHE BOOL "Force picoquic to fetch picotls" FORCE)
+
+CPMAddPackage(
+  NAME picoquic
+  GITHUB_REPOSITORY private-octopus/picoquic
+  GIT_TAG v2026.09.24.61fcd56
+  GIT_SHALLOW TRUE
+)
+
 enable_testing()
 
 find_package(OpenSSL REQUIRED)
@@ -16,29 +26,26 @@ find_package(Threads REQUIRED)
 find_path(LIBURING_INCLUDE_DIR liburing.h REQUIRED)
 find_library(LIBURING_LIBRARY uring REQUIRED)
 
-include(FetchContent)
-FetchContent_Declare(
-  gtest
-  URL https://github.com/google/googletest/releases/download/v1.17.0/googletest-1.17.0.tar.gz
-)
-
-FetchContent_Declare(
-  gbench
-  URL https://github.com/google/benchmark/archive/refs/tags/v1.9.5.tar.gz
-)
-
 set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(gtest gbench)
+CPMAddPackage("gh:google/googletest@1.17.0")
+CPMAddPackage("gh:google/benchmark@1.9.5")
 
 add_library(
   peb_core STATIC
   src/async_file_reader.cpp
   src/backend_pool.cpp
+  src/buffer_budget.cpp
   src/connection.cpp
   src/hpack.cpp
   src/http2_connection.cpp
+  src/http3_connection.cpp
+  src/metrics.cpp
+  src/picoquic_http3_transport.cpp
+  src/qpack.cpp
   src/proxy_server.cpp
+  src/proxy_router.cpp
   src/reactor.cpp
+  src/quic_reactor.cpp
   src/router.cpp
   src/server.cpp
   src/tls_context.cpp
@@ -46,8 +53,22 @@ add_library(
   src/websocket_connection.cpp
 )
 
-target_include_directories(peb_core PUBLIC include ${LIBURING_INCLUDE_DIR})
-target_link_libraries(peb_core PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${LIBURING_LIBRARY})
+target_include_directories(
+  peb_core PUBLIC
+  include
+  ${LIBURING_INCLUDE_DIR}
+  ${picoquic_SOURCE_DIR}/picoquic
+)
+
+target_link_libraries(
+  peb_core PUBLIC
+  OpenSSL::SSL
+  OpenSSL::Crypto
+  Threads::Threads
+  ${LIBURING_LIBRARY}
+  picoquic-core
+  picoquic-log
+)
 
 add_executable(peb src/main.cpp)
 target_link_libraries(peb PRIVATE peb_core)

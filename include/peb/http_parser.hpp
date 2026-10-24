@@ -1,6 +1,8 @@
 #pragma once
 #include "http_request.hpp"
+#include <algorithm>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -15,6 +17,12 @@
 class HttpRequestParser
 {
 public:
+  using StreamingFactory =
+    std::function<std::optional<StreamingRequestSession>(const HttpRequest&)>;
+  void set_streaming_factory(StreamingFactory factory)
+  {
+    streaming_factory_ = std::move(factory);
+  }
   // Appends newly-arrived bytes and makes as much parsing progress as
   // possible. Any fully-parsed requests land in an internal queue
   // (check has_request()/pop_request()). Returns false only if the
@@ -22,11 +30,23 @@ public:
   // connection in that case.
   bool feed(const char* data, std::size_t len)
   {
+    if (!buffer_reservation_.grow(len)) return false;
     buffer_.append(data, len);
-    return parse_available();
+    bool ok = parse_available();
+    std::size_t retained = buffer_.size() + current_.body.size();
+    if (buffer_reservation_.bytes() > retained)
+      buffer_reservation_.shrink(buffer_reservation_.bytes() - retained);
+    if (buffer_.empty()) std::string().swap(buffer_);
+    else if (buffer_.capacity() > buffer_.size() * 2 + 4096)
+      buffer_.shrink_to_fit();
+    return ok;
   }
 
   bool has_request() const { return !completed_.empty(); }
+  bool has_partial_request() const
+  {
+    return state_ != State::request_line || !buffer_.empty();
+  }
 
   HttpRequest pop_request()
   {
@@ -48,6 +68,7 @@ private:
   };
 
   static constexpr std::size_t max_body_size = 20 * 1024 * 1024; // 20 MB
+  static constexpr std::size_t max_header_size = 64 * 1024;
 
   bool parse_available()
   {
@@ -60,6 +81,10 @@ private:
           auto line = extract_line();
           if (!line)
             return true; // need more bytes
+          if (line->size() + 2 > max_header_size ||
+              !current_header_reservation_.grow(line->size() + 2))
+            return false;
+          current_header_bytes_ += line->size() + 2;
           std::istringstream line_stream(*line);
           if (!(line_stream >> current_.method >> current_.path >>
                 current_.version))
@@ -76,6 +101,12 @@ private:
           if (!line)
             return true;
 
+          if (current_header_bytes_ > max_header_size - 2 ||
+              line->size() + 2 > max_header_size - current_header_bytes_ ||
+              !current_header_reservation_.grow(line->size() + 2))
+            return false;
+          current_header_bytes_ += line->size() + 2;
+
           if (line->empty())
           {
             // Blank line ends the headers -- decide how (or
@@ -87,6 +118,7 @@ private:
 
             if (strcasecmp(transfer_encoding.c_str(), "chunked") == 0)
             {
+              initialize_streaming_request();
               state_ = State::body_chunk_size;
             }
             else if (!content_length_str.empty())
@@ -101,6 +133,7 @@ private:
               }
               if (remaining_ > max_body_size)
                 return false;
+              initialize_streaming_request();
               state_ = (remaining_ == 0) ? finish_and(State::request_line)
                                          : State::body_content_length;
             }
@@ -125,12 +158,21 @@ private:
 
         case State::body_content_length:
         {
-          if (buffer_.size() < remaining_)
-            return true;
-          current_.body = buffer_.substr(0, remaining_);
-          buffer_.erase(0, remaining_);
+          if (buffer_.empty()) return true;
+          std::size_t consumed = std::min(buffer_.size(), remaining_);
+          if (current_.streaming_session && current_.streaming_session->on_body)
+            current_.streaming_session->on_body(
+              std::string_view(buffer_.data(), consumed));
+          else
+          {
+            BufferReservation body_copy_reservation;
+            if (!body_copy_reservation.grow(consumed)) return false;
+            current_.body.append(buffer_.data(), consumed);
+          }
+          buffer_.erase(0, consumed);
           search_from_ = 0;
-          state_ = finish_and(State::request_line);
+          remaining_ -= consumed;
+          if (remaining_ == 0) state_ = finish_and(State::request_line);
           break;
         }
 
@@ -158,14 +200,23 @@ private:
 
         case State::body_chunk_data:
         {
-          if (buffer_.size() < remaining_)
-            return true;
-          if (current_.body.size() + remaining_ > max_body_size)
-            return false;
-          current_.body += buffer_.substr(0, remaining_);
-          buffer_.erase(0, remaining_);
+          if (buffer_.empty()) return true;
+          std::size_t consumed = std::min(buffer_.size(), remaining_);
+          if (body_received_ > max_body_size - consumed) return false;
+          body_received_ += consumed;
+          if (current_.streaming_session && current_.streaming_session->on_body)
+            current_.streaming_session->on_body(
+              std::string_view(buffer_.data(), consumed));
+          else
+          {
+            BufferReservation body_copy_reservation;
+            if (!body_copy_reservation.grow(consumed)) return false;
+            current_.body.append(buffer_.data(), consumed);
+          }
+          buffer_.erase(0, consumed);
           search_from_ = 0;
-          state_ = State::body_chunk_data_crlf;
+          remaining_ -= consumed;
+          if (remaining_ == 0) state_ = State::body_chunk_data_crlf;
           break;
         }
 
@@ -198,9 +249,26 @@ private:
   // the state the parser should continue in (always request_line).
   State finish_and(State next_state)
   {
+    if (!current_.body.empty()) {
+      auto body_bytes = current_.body.size();
+      current_.body_reservation = std::make_shared<BufferReservation>(
+        buffer_reservation_.split(body_bytes));
+    }
+    current_.header_reservation = std::make_shared<BufferReservation>(
+      std::move(current_header_reservation_));
+    current_header_bytes_ = 0;
+    body_received_ = 0;
     completed_.push_back(std::move(current_));
     current_ = HttpRequest{};
     return next_state;
+  }
+
+  void initialize_streaming_request()
+  {
+    if (streaming_factory_)
+      if (auto session = streaming_factory_(current_))
+        current_.streaming_session =
+          std::make_shared<StreamingRequestSession>(std::move(*session));
   }
 
   std::optional<std::string> extract_line()
@@ -220,9 +288,14 @@ private:
   }
 
   std::string buffer_;
+  BufferReservation buffer_reservation_;
+  BufferReservation current_header_reservation_;
+  std::size_t current_header_bytes_ = 0;
   std::size_t search_from_ = 0;
   State state_ = State::request_line;
   HttpRequest current_;
   std::size_t remaining_ = 0;
+  std::size_t body_received_ = 0;
+  StreamingFactory streaming_factory_;
   std::deque<HttpRequest> completed_;
 };

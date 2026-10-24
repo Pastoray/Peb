@@ -1,12 +1,19 @@
 #pragma once
 #include "http_request.hpp"
 #include "http_response.hpp"
+#include "metrics.hpp"
 #include "websocket_connection.hpp"
+#include <chrono>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
+#include <string_view>
 
 using Handler = std::function<HttpResponse(const HttpRequest&)>;
+
+using StreamingRequestFactory =
+  std::function<StreamingRequestSession(const HttpRequest&)>;
 
 // Callbacks a WebSocket route implements. Event-driven, matching the
 // non-blocking reactor model everything else here uses -- no handler
@@ -37,6 +44,13 @@ public:
   explicit Router(std::string static_root)
       : static_root_(std::move(static_root))
   {
+    get_routes_["/metrics"] = [](const HttpRequest&)
+    {
+      HttpResponse response;
+      response.set_body(
+        ServerMetrics::instance().prometheus(), "text/plain; version=0.0.4");
+      return response;
+    };
   }
 
   void get(const std::string& path, Handler handler)
@@ -47,9 +61,27 @@ public:
   {
     post_routes_[path] = std::move(handler);
   }
+  void post_streaming(const std::string& path, StreamingRequestFactory factory)
+  {
+    streaming_post_routes_[path] = std::move(factory);
+  }
+  std::optional<StreamingRequestSession> create_streaming_session(
+    const HttpRequest& request) const
+  {
+    if (request.method != "POST")
+      return std::nullopt;
+    auto it = streaming_post_routes_.find(request.path);
+    if (it == streaming_post_routes_.end())
+      return std::nullopt;
+    return it->second(request);
+  }
   void websocket(const std::string& path, WebSocketHandlers handlers)
   {
     ws_routes_[path] = std::move(handlers);
+  }
+  void set_fallback_handler(Handler handler)
+  {
+    fallback_handler_ = std::move(handler);
   }
 
   HttpResponse route(const HttpRequest& req) const;
@@ -83,7 +115,10 @@ private:
   HttpResponse serve_static_file(const std::string& path) const;
 
   std::string static_root_;
+  HttpResponse route_impl(const HttpRequest& req) const;
   std::map<std::string, Handler> get_routes_;
   std::map<std::string, Handler> post_routes_;
+  std::map<std::string, StreamingRequestFactory> streaming_post_routes_;
   std::map<std::string, WebSocketHandlers> ws_routes_;
+  Handler fallback_handler_;
 };

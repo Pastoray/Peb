@@ -26,15 +26,25 @@ bool Http2Connection::consume_preface()
 
 bool Http2Connection::feed(const char* data, std::size_t len)
 {
+  if (!read_buffer_reservation_.grow(len)) return false;
   read_buffer_.append(data, len);
+  bool ok = true;
   if (!preface_consumed_)
   {
     if (!consume_preface())
-      return false;
-    if (!preface_consumed_)
-      return true; // still waiting for the rest of the preface
+      ok = false;
+    else if (preface_consumed_)
+      ok = process_frames();
   }
-  return process_frames();
+  else
+    ok = process_frames();
+  if (read_buffer_reservation_.bytes() > read_buffer_.size())
+    read_buffer_reservation_.shrink(
+      read_buffer_reservation_.bytes() - read_buffer_.size());
+  if (read_buffer_.empty()) std::string().swap(read_buffer_);
+  else if (read_buffer_.capacity() > read_buffer_.size() * 2 + 4096)
+    read_buffer_.shrink_to_fit();
+  return ok;
 }
 
 bool Http2Connection::process_frames()
@@ -152,6 +162,10 @@ bool Http2Connection::handle_headers(
 
   Stream& stream = streams_[header.stream_id];
   stream.id = header.stream_id;
+  if (remaining > 64 * 1024 -
+        std::min<std::size_t>(stream.request_header_reservation.bytes(), 64 * 1024) ||
+      !stream.request_header_reservation.grow(remaining))
+    return false;
   stream.header_block_buffer.append(
     reinterpret_cast<const char*>(payload + offset), remaining);
 
@@ -178,6 +192,11 @@ bool Http2Connection::handle_continuation(
     return false; // out-of-sequence
   auto it = streams_.find(header.stream_id);
   if (it == streams_.end())
+    return false;
+
+  if (header.length > 64 * 1024 -
+        std::min<std::size_t>(it->second.request_header_reservation.bytes(), 64 * 1024) ||
+      !it->second.request_header_reservation.grow(header.length))
     return false;
 
   it->second.header_block_buffer.append(
@@ -219,7 +238,13 @@ bool Http2Connection::finish_headers_for_stream(Stream& stream)
   }
   stream.pending_request = std::move(req);
   stream.pending_request.client_cert_subject = client_cert_subject_;
-  stream.header_block_buffer.clear();
+  if (auto session = router_.create_streaming_session(stream.pending_request))
+  {
+    stream.streaming_session =
+      std::make_shared<StreamingRequestSession>(std::move(*session));
+    stream.pending_request.streaming_session = stream.streaming_session;
+  }
+  std::string().swap(stream.header_block_buffer);
 
   if (stream.end_stream_received)
   {
@@ -253,10 +278,22 @@ bool Http2Connection::handle_data(
   remaining -= pad_length;
 
   constexpr std::size_t max_body_size = 20 * 1024 * 1024;
-  if (stream.body.size() + remaining > max_body_size)
+  if (remaining > max_body_size - stream.body_bytes_received)
     return false;
-  stream.body.append(
-    reinterpret_cast<const char*>(payload + offset), remaining);
+  stream.body_bytes_received += remaining;
+  if (stream.streaming_session)
+  {
+    if (stream.streaming_session->on_body && remaining)
+      stream.streaming_session->on_body(std::string_view(
+        reinterpret_cast<const char*>(payload + offset), remaining));
+  }
+  else
+  {
+    if (!stream.request_body_reservation.grow(remaining))
+      return false;
+    stream.body.append(
+      reinterpret_cast<const char*>(payload + offset), remaining);
+  }
 
   // Replenish flow control for what we just consumed, at both stream and
   // connection level -- without this, a client sending a body larger
@@ -350,7 +387,7 @@ bool Http2Connection::handle_goaway(const FrameHeader&, const uint8_t*)
 
 void Http2Connection::dispatch_request(Stream& stream)
 {
-  stream.pending_request.body = stream.body;
+  stream.pending_request.body = std::move(stream.body);
   uint32_t stream_id = stream.id;
   HttpResponse res = router_.route(stream.pending_request);
   send_response(stream, res); // `stream` still valid here
@@ -363,6 +400,14 @@ void Http2Connection::dispatch_request(Stream& stream)
 
 void Http2Connection::send_response(Stream& stream, HttpResponse& res)
 {
+  if (!res.use_chunked_encoding && !res.body.empty()) {
+    if (res.body_reservation) {
+      stream.response_body_lease = res.body_reservation;
+    } else if (!stream.response_body_reservation.grow(res.body.size())) {
+      res = HttpResponse{};
+      res.set_status(503, "Service Unavailable");
+    }
+  }
   std::vector<hpack::HeaderField> fields;
   fields.push_back({ ":status", std::to_string(res.status_code) });
   for (auto& [key, value] : res.headers)
@@ -399,7 +444,7 @@ void Http2Connection::send_response(Stream& stream, HttpResponse& res)
 
   if (!res.use_chunked_encoding)
   {
-    stream.pending_body = res.body;
+    stream.pending_body = std::move(res.body);
     stream.pending_body_is_final = true;
     try_send_data(stream);
   }
@@ -438,13 +483,18 @@ void Http2Connection::try_send_data(Stream& stream)
     std::size_t take =
       std::min(static_cast<std::size_t>(available), stream.pending_body.size());
     std::string frame_payload = stream.pending_body.substr(0, take);
-    stream.pending_body.erase(0, take);
-
-    bool is_final_frame = stream.pending_body.empty() &&
+    bool is_final_frame = take == stream.pending_body.size() &&
                           stream.pending_body_is_final &&
                           !stream.streaming_response;
     send_frame(
       FrameType::data, is_final_frame ? 0x1 : 0x0, stream.id, frame_payload);
+    stream.pending_body.erase(0, take);
+    if (stream.pending_body.empty()) {
+      std::string().swap(stream.pending_body);
+      stream.response_body_reservation.shrink(
+        stream.response_body_reservation.bytes());
+      stream.response_body_lease.reset();
+    }
 
     connection_send_window_ -= static_cast<int32_t>(take);
     stream.send_window -= static_cast<int32_t>(take);
@@ -471,7 +521,14 @@ void Http2Connection::produce_next_chunk(Stream& stream)
     try_send_data(stream);
     return;
   }
-  stream.pending_body += *chunk;
+  if (!stream.response_body_reservation.grow(chunk->size())) {
+    std::string rst_payload(4, '\0');
+    rst_payload[3] = static_cast<char>(0x0b); // ENHANCE_YOUR_CALM
+    send_frame(FrameType::rst_stream, 0, stream.id, rst_payload);
+    stream.response_complete = true;
+    return;
+  }
+  stream.pending_body = std::move(*chunk);
   try_send_data(stream);
   stream.next_chunk_deadline = Clock::now() + std::chrono::milliseconds(300);
 }

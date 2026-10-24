@@ -1,9 +1,15 @@
 #pragma once
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 // Opens a short-lived blocking TCP connection to host:port with a
@@ -22,7 +28,55 @@ struct Backend
     true
   }; // optimistic until the first health check says otherwise
 
-  Backend(std::string h, int p) : host(std::move(h)), port(p) {}
+  Backend(std::string h, int p, std::size_t max_idle_connections = 8)
+      : host(std::move(h)), port(p), max_idle_connections_(max_idle_connections)
+  {
+  }
+  ~Backend()
+  {
+    for (int fd : idle_connections_)
+      close(fd);
+  }
+
+  int acquire_idle_connection()
+  {
+    while (true)
+    {
+      int fd = -1;
+      {
+        std::lock_guard<std::mutex> lock(connection_mutex_);
+        if (idle_connections_.empty())
+          return -1;
+        fd = idle_connections_.front();
+        idle_connections_.pop_front();
+      }
+      pollfd event{ fd, POLLIN | POLLHUP | POLLERR, 0 };
+      int ready = poll(&event, 1, 0);
+      if (ready == 0)
+        return fd;
+      char byte;
+      ssize_t peek = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+      if (peek < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return fd;
+      close(fd); // EOF or unsolicited bytes: never reuse a stale socket
+    }
+  }
+
+  void release_connection(int fd)
+  {
+    if (fd < 0)
+      return;
+    std::lock_guard<std::mutex> lock(connection_mutex_);
+    if (idle_connections_.size() >= max_idle_connections_)
+      close(fd);
+    else
+      idle_connections_.push_back(fd);
+  }
+
+private:
+  std::mutex connection_mutex_;
+  std::deque<int> idle_connections_;
+  std::size_t max_idle_connections_;
 };
 
 // Owns the set of backend servers, hands out round-robin picks among the
@@ -41,7 +95,8 @@ public:
   // health_check_path: HTTP path probed periodically (e.g. "/api/health")
   // health_check_interval: how often each backend gets re-probed
   BackendPool(const std::vector<std::string>& backend_specs,
-    std::string health_check_path, std::chrono::seconds health_check_interval);
+    std::string health_check_path, std::chrono::seconds health_check_interval,
+    std::size_t max_idle_connections = 8);
   ~BackendPool();
 
   BackendPool(const BackendPool&) = delete;
@@ -63,6 +118,7 @@ private:
 
   std::string health_check_path_;
   std::chrono::seconds health_check_interval_;
+  std::size_t max_idle_connections_;
   std::atomic<bool> stopping_{ false };
   std::thread health_check_thread_;
 };

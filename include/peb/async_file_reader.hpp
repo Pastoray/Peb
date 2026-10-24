@@ -1,4 +1,5 @@
 #pragma once
+#include "buffer_budget.hpp"
 #include <cstdint>
 #include <functional>
 #include <liburing.h>
@@ -50,7 +51,8 @@ private:
   struct PendingRead
   {
     int fd = -1;
-    std::vector<char> buffer;
+    std::string buffer;
+    BufferReservation reservation;
     std::function<void(std::optional<std::string>)> callback;
   };
 

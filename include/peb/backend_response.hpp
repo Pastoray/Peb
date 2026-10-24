@@ -13,9 +13,12 @@
 struct BackendResponse
 {
   int status_code = 0;
+  std::string version;
   std::string status_text;
   std::map<std::string, std::string> headers;
   std::string body;
+  BufferReservation body_reservation;
+  bool reusable = false;
 
   std::string get_header(const std::string& name) const
   {
@@ -32,7 +35,7 @@ namespace detail
 {
 
   inline bool read_chunked_backend_body(
-    ConnectionReader& reader, std::string& out)
+    ConnectionReader& reader, std::string& out, BufferReservation& reservation)
   {
     constexpr std::size_t max_body_size =
       50 * 1024 * 1024; // proxied bodies can be larger than API responses
@@ -71,7 +74,11 @@ namespace detail
         break;
       }
 
-      if (out.size() + chunk_size > max_body_size)
+      if (chunk_size > max_body_size - out.size() ||
+          !reservation.grow(chunk_size))
+        return false;
+      BufferReservation copy_reservation;
+      if (!copy_reservation.grow(chunk_size))
         return false;
       auto chunk_data = reader.read_exact(chunk_size);
       if (!chunk_data)
@@ -94,16 +101,15 @@ namespace detail
 // shows up with older/simpler backends, but a proxy has to handle it or
 // risk hanging forever waiting for a Content-Length that's never coming.
 inline std::optional<BackendResponse> read_backend_response(
-  ConnectionReader& reader)
+  ConnectionReader& reader, bool request_was_head = false)
 {
   auto status_line = reader.read_line();
   if (!status_line)
     return std::nullopt;
 
   std::istringstream status_stream(*status_line);
-  std::string version;
   BackendResponse res;
-  if (!(status_stream >> version >> res.status_code))
+  if (!(status_stream >> res.version >> res.status_code))
     return std::nullopt;
   std::getline(status_stream, res.status_text);
   std::size_t start = res.status_text.find_first_not_of(" \t");
@@ -131,10 +137,26 @@ inline std::optional<BackendResponse> read_backend_response(
 
   std::string transfer_encoding = res.get_header("Transfer-Encoding");
   std::string content_length_str = res.get_header("Content-Length");
+  std::string connection = res.get_header("Connection");
+  bool chunked = strcasecmp(transfer_encoding.c_str(), "chunked") == 0;
+  bool close_delimited = !chunked && content_length_str.empty() &&
+                         !request_was_head && res.status_code != 204 &&
+                         res.status_code != 304;
+  res.reusable =
+    !close_delimited && ((res.version == "HTTP/1.1" &&
+                           strcasecmp(connection.c_str(), "close") != 0) ||
+                          (res.version == "HTTP/1.0" &&
+                            strcasecmp(connection.c_str(), "keep-alive") == 0));
 
-  if (strcasecmp(transfer_encoding.c_str(), "chunked") == 0)
+  if (request_was_head || res.status_code == 204 || res.status_code == 304)
   {
-    if (!detail::read_chunked_backend_body(reader, res.body))
+    // These response forms carry no message body even if representation
+    // metadata advertises a Content-Length.
+  }
+  else if (chunked)
+  {
+    if (!detail::read_chunked_backend_body(
+          reader, res.body, res.body_reservation))
       return std::nullopt;
   }
   else if (!content_length_str.empty())
@@ -148,17 +170,22 @@ inline std::optional<BackendResponse> read_backend_response(
     {
       return std::nullopt;
     }
+    if (!res.body_reservation.grow(content_length))
+      return std::nullopt;
     auto body_data = reader.read_exact(content_length);
     if (!body_data)
       return std::nullopt;
-    res.body = *body_data;
+    res.body = std::move(*body_data);
   }
   else if (res.status_code != 204 && res.status_code != 304)
   {
     // No length given at all -- read until the backend closes the
     // connection. (204/304 are defined to never have a body.)
-    res.body = reader.read_until_close();
+    auto body = reader.read_until_close(res.body_reservation);
+    if (!body)
+      return std::nullopt;
+    res.body = std::move(*body);
   }
 
-  return res;
+  return std::move(res);
 }

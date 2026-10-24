@@ -1,10 +1,22 @@
 #pragma once
+#include "buffer_budget.hpp"
 #include "connection_reader.hpp"
 #include <map>
+#include <functional>
 #include <optional>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <strings.h> // strcasecmp
+
+struct HttpResponse;
+struct HttpRequest;
+struct StreamingRequestSession
+{
+  std::function<void(std::string_view)> on_body;
+  std::function<HttpResponse(const HttpRequest&)> on_complete;
+};
 
 struct HttpRequest
 {
@@ -13,6 +25,11 @@ struct HttpRequest
   std::string version; // HTTP/1.1
   std::map<std::string, std::string> headers;
   std::string body;
+  std::shared_ptr<BufferReservation> body_reservation;
+  std::shared_ptr<BufferReservation> header_reservation;
+  // Present only for routes registered with Router::post_streaming(). The
+  // body callback receives ephemeral views while the transport parses input.
+  std::shared_ptr<StreamingRequestSession> streaming_session;
 
   // Populated by the server after a successful mTLS handshake if the
   // client presented a certificate; empty otherwise.
@@ -47,6 +64,10 @@ struct HttpRequest
     auto request_line = reader.read_line();
     if (!request_line)
       return std::nullopt;
+    req.header_reservation = std::make_shared<BufferReservation>();
+    if (request_line->size() > 64 * 1024 ||
+        !req.header_reservation->grow(request_line->size()))
+      return std::nullopt;
 
     std::istringstream line_stream(*request_line);
     if (!(line_stream >> req.method >> req.path >> req.version))
@@ -57,6 +78,10 @@ struct HttpRequest
     {
       auto header_line = reader.read_line();
       if (!header_line)
+        return std::nullopt;
+      if (header_line->size() + 2 > 64 * 1024 ||
+          req.header_reservation->bytes() + header_line->size() + 2 > 64 * 1024 ||
+          !req.header_reservation->grow(header_line->size() + 2))
         return std::nullopt;
       if (header_line->empty())
         break; // blank line = end of headers
@@ -79,7 +104,8 @@ struct HttpRequest
     std::string transfer_encoding = req.get_header("Transfer-Encoding");
     if (strcasecmp(transfer_encoding.c_str(), "chunked") == 0)
     {
-      if (!read_chunked_body(reader, req.body))
+      req.body_reservation = std::make_shared<BufferReservation>();
+      if (!read_chunked_body(reader, req.body, *req.body_reservation))
         return std::nullopt;
     }
     else
@@ -103,10 +129,14 @@ struct HttpRequest
         if (content_length > max_body_size)
           return std::nullopt;
 
+        req.body_reservation = std::make_shared<BufferReservation>();
+        if (!req.body_reservation->grow(content_length))
+          return std::nullopt;
+
         auto body_data = reader.read_exact(content_length);
         if (!body_data)
           return std::nullopt;
-        req.body = *body_data;
+        req.body = std::move(*body_data);
       }
     }
 
@@ -121,7 +151,8 @@ private:
   //   0\r\n
   //   [trailer headers]\r\n
   //   \r\n
-  static bool read_chunked_body(ConnectionReader& reader, std::string& out)
+  static bool read_chunked_body(ConnectionReader& reader, std::string& out,
+                                BufferReservation& reservation)
   {
     constexpr std::size_t max_body_size = 20 * 1024 * 1024; // 20 MB total
 
@@ -161,7 +192,12 @@ private:
         break;
       }
 
-      if (out.size() + chunk_size > max_body_size)
+      if (chunk_size > max_body_size - out.size())
+        return false;
+      if (!reservation.grow(chunk_size))
+        return false;
+      BufferReservation chunk_copy_reservation;
+      if (!chunk_copy_reservation.grow(chunk_size))
         return false;
 
       auto chunk_data = reader.read_exact(chunk_size);

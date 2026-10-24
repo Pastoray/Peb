@@ -100,3 +100,27 @@ TEST(RouterTest, RejectsEmptyOrMalformedPaths)
   EXPECT_EQ(response_empty.status_code, 404);
   EXPECT_EQ(response_no_slash.status_code, 404);
 }
+
+TEST(RouterTest, AdaptsStreamingPostRouteForBufferedTransports)
+{
+  Router router(static_root);
+  std::string consumed;
+  router.post_streaming("/upload", [&consumed](const HttpRequest&) {
+    StreamingRequestSession session;
+    session.on_body = [&consumed](std::string_view chunk) { consumed += chunk; };
+    session.on_complete = [](const HttpRequest& request) {
+      HttpResponse response;
+      response.set_body(request.body, "text/plain");
+      return response;
+    };
+    return session;
+  });
+
+  HttpRequest request;
+  request.method = "POST";
+  request.path = "/upload";
+  request.body = "buffered payload";
+  auto response = router.route(request);
+  EXPECT_EQ(consumed, request.body);
+  EXPECT_EQ(response.body, request.body);
+}

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
@@ -14,8 +15,10 @@
 #include <unistd.h>
 #include <vector>
 
-Reactor::Reactor(int port, const Router& router, TlsContext* tls_context)
-    : port_(port), router_(router), tls_context_(tls_context)
+Reactor::Reactor(int port, const Router& router, TlsContext* tls_context,
+                 std::size_t max_connections)
+    : port_(port), max_connections_(std::max<std::size_t>(1, max_connections)),
+      router_(router), tls_context_(tls_context)
 {
 }
 
@@ -93,6 +96,9 @@ void Reactor::request_stop()
 
 void Reactor::run()
 {
+  // OpenSSL's socket BIO may write while a peer has already reset its
+  // connection; treat SIGPIPE as a per-connection I/O failure.
+  std::signal(SIGPIPE, SIG_IGN);
   setup_listener();
   if (listen_fd_ == -1)
     return;
@@ -261,6 +267,8 @@ void Reactor::run()
       "Drain deadline hit with " + std::to_string(connections_.size()) +
         " connection(s) still open -- closing them now");
   }
+  for (std::size_t i = 0; i < connections_.size(); ++i)
+    ServerMetrics::instance().connection_closed();
   connections_
     .clear(); // each Connection's destructor closes its fd/SSL cleanly
 
@@ -289,6 +297,15 @@ void Reactor::accept_new_connections()
       break;
     }
 
+    // Reject promptly under load. The listen backlog absorbs short bursts;
+    // accepted sockets never accumulate outside the bounded reactor map.
+    if (connections_.size() >= max_connections_)
+    {
+      ServerMetrics::instance().connection_rejected();
+      close(client_fd);
+      continue;
+    }
+
     // Disable Nagle's algorithm: we write full HTTP responses (or
     // full chunk frames) in one go, so batching small writes to wait
     // for more data would only add latency here.
@@ -307,6 +324,7 @@ void Reactor::accept_new_connections()
       ssl,
       &router_,
       async_file_reader_.is_valid() ? &async_file_reader_ : nullptr);
+    ServerMetrics::instance().connection_opened();
 
     epoll_event client_event{};
     client_event.events = EPOLLIN | EPOLLET;
@@ -387,7 +405,8 @@ void Reactor::fire_due_timers()
 void Reactor::close_connection(int fd)
 {
   epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
-  connections_.erase(fd); // Connection destructor closes the fd and frees SSL*
+  if (connections_.erase(fd) != 0)
+    ServerMetrics::instance().connection_closed(); // closes fd and SSL*
 }
 
 void Reactor::update_epoll_interest(Connection& conn)

@@ -1,6 +1,7 @@
 #include "peb/logger.hpp"
 #include "peb/router.hpp"
 #include "peb/server.hpp"
+#include "peb/quic_reactor.hpp"
 #include "peb/tls_context.hpp"
 #include <chrono>
 #include <csignal>
@@ -93,6 +94,7 @@ int main(int argc, char* argv[])
 {
   int http_port = 8080;
   int https_port = 8443;
+  int quic_port = 4433;
   std::string static_root = "./public";
   std::string cert_path = "./certs/server.crt";
   std::string key_path = "./certs/server.key";
@@ -113,6 +115,8 @@ int main(int argc, char* argv[])
     client_ca_path = argv[6];
   if (argc > 7)
     require_client_cert = (std::string(argv[7]) == "true");
+  if (argc > 8)
+    quic_port = std::stoi(argv[8]);
 
   // The thread-pool server never implemented an HTTP/2 frame layer, so
   // it must not advertise "h2" via ALPN -- a real client would then try
@@ -135,10 +139,13 @@ int main(int argc, char* argv[])
   Router https_router(static_root);
   register_common_routes(https_router);
   std::unique_ptr<Server> https_server;
+  std::unique_ptr<QuicReactor> quic_server;
   if (tls_ok)
   {
     https_server =
       std::make_unique<Server>(https_port, https_router, 8, &tls_context);
+    quic_server = std::make_unique<QuicReactor>(
+      static_cast<uint16_t>(quic_port), https_router, key_path, cert_path);
   }
 
   // Block SIGTERM/SIGINT in this thread BEFORE spawning any others --
@@ -157,9 +164,13 @@ int main(int argc, char* argv[])
 
   std::thread http_thread([&http_server] { http_server.run(); });
   std::thread https_thread;
+  std::thread quic_thread;
   if (https_server)
   {
     https_thread = std::thread([&https_server] { https_server->run(); });
+    quic_thread = std::thread([&quic_server] { quic_server->run(); });
+    Logger::info("main", "HTTP/3 over QUIC on UDP 0.0.0.0:" +
+      std::to_string(quic_port));
   }
 
   int received_signal = 0;
@@ -173,6 +184,8 @@ int main(int argc, char* argv[])
   http_server.stop();
   if (https_server)
     https_server->stop();
+  if (quic_server)
+    quic_server->stop();
 
   constexpr auto grace_period = std::chrono::seconds(10);
   Logger::info("main",
@@ -217,6 +230,8 @@ int main(int argc, char* argv[])
   http_thread.join();
   if (https_thread.joinable())
     https_thread.join();
+  if (quic_thread.joinable())
+    quic_thread.join();
 
   Logger::info("main", "Shutdown complete");
   return 0;
